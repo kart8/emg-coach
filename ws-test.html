@@ -1,0 +1,14 @@
+<!doctype html><meta charset="utf-8">
+<title>WS Mixed-Content Test</title>
+<p id="s">testing…</p>
+<script>
+(async () => {
+  const s = document.getElementById('s');
+  try {
+    const ws = new WebSocket('ws://192.168.4.1:81');
+    ws.onopen  = () => s.textContent = '✅ WS OPENED';
+    ws.onerror = (e) => s.textContent = '❌ WS ERROR (blocked?)';
+    ws.onclose = () => s.textContent = 'ℹ️ WS CLOSED';
+  } catch(e) { s.textContent = '❌ SecurityError: '+e.message; }
+})();
+</script>
