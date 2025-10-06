@@ -1,0 +1,180 @@
+<!doctype html>
+<html lang="nl">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no"/>
+  <title>EMG Coach</title>
+  <link rel="manifest" href="manifest.json">
+  <meta name="theme-color" content="#0f172a">
+  <link rel="apple-touch-icon" href="icons/icon-192.png">
+  <style>
+    :root{--bg:#0f172a;--fg:#e5e7eb;--muted:#94a3b8;--accent:#22c55e;--card:#111827;}
+    *{box-sizing:border-box} body{margin:0;background:var(--bg);color:var(--fg);font:15px system-ui, -apple-system, Segoe UI, Roboto}
+    .wrap{max-width:800px;margin:0 auto;padding:16px;display:flex;flex-direction:column;gap:12px}
+    .bar{display:flex;justify-content:space-between;align-items:center}
+    h1{font-size:20px;margin:0}
+    .btn{background:#1f2937;color:#fff;border:1px solid #374151;padding:10px 14px;border-radius:12px;font-weight:600;cursor:pointer}
+    .btn:disabled{opacity:.6;cursor:not-allowed}
+    .card{background:var(--card);border:1px solid #1f2937;border-radius:16px;padding:14px}
+    .row{display:grid;grid-template-columns:1fr 1fr;gap:10px}
+    .kpi{display:flex;flex-direction:column;gap:6px}
+    .kpi h3{margin:0;font-size:13px;color:var(--muted)}
+    .kpi .val{font-size:28px;font-weight:700}
+    .status{font-size:13px;color:var(--muted)}
+    /* Gauge */
+    .gauge{width:100%;height:160px;display:block}
+  </style>
+</head>
+<body>
+<div class="wrap">
+  <div class="bar">
+    <h1>EMG Coach</h1>
+    <button id="installBtn" class="btn" hidden>Installeer</button>
+  </div>
+
+  <div class="card">
+    <div class="status">WebSocket: <span id="wsState">niet verbonden</span></div>
+    <div style="margin-top:10px;display:flex;gap:8px;flex-wrap:wrap">
+      <button id="connectBtn" class="btn">Verbinden</button>
+      <button id="calBtn" class="btn" disabled>Calibreren (MVC)</button>
+      <button id="resetBtn" class="btn" disabled>Reset sessie</button>
+    </div>
+  </div>
+
+  <div class="card">
+    <svg class="gauge" viewBox="0 0 200 120">
+      <path d="M10,110 A90,90 0 0 1 190,110" fill="none" stroke="#1f2937" stroke-width="18" stroke-linecap="round"/>
+      <path id="gArc" d="M10,110 A90,90 0 0 1 10,110" fill="none" stroke="#22c55e" stroke-width="18" stroke-linecap="round"/>
+      <text id="gText" x="100" y="95" font-size="24" text-anchor="middle" fill="white" font-weight="700">-- %MVC</text>
+    </svg>
+  </div>
+
+  <div class="row">
+    <div class="card kpi">
+      <h3>Reps</h3>
+      <div class="val" id="reps">0</div>
+      <div class="status" id="effInfo">Effectieve reps: 0</div>
+    </div>
+    <div class="card kpi">
+      <h3>Set status</h3>
+      <div class="val" id="setState">Wachten…</div>
+      <div class="status" id="hint">Tip: houd tempo 2-0-2</div>
+    </div>
+  </div>
+
+  <div class="card">
+    <h3 style="margin:0 0 6px 0;color:var(--muted)">Log</h3>
+    <pre id="log" style="margin:0;height:160px;overflow:auto;white-space:pre-wrap"></pre>
+  </div>
+</div>
+
+<script>
+  // --- PWA install prompt ---
+  let deferredPrompt=null;
+  const installBtn=document.getElementById('installBtn');
+  window.addEventListener('beforeinstallprompt', (e)=>{
+    e.preventDefault(); deferredPrompt=e; installBtn.hidden=false;
+  });
+  installBtn.addEventListener('click', async ()=>{
+    installBtn.hidden=true; if(!deferredPrompt) return;
+    deferredPrompt.prompt(); await deferredPrompt.userChoice; deferredPrompt=null;
+  });
+  if('serviceWorker' in navigator){ navigator.serviceWorker.register('./sw.js'); }
+
+  // --- UI refs ---
+  const wsStateEl = document.getElementById('wsState');
+  const connectBtn = document.getElementById('connectBtn');
+  const calBtn = document.getElementById('calBtn');
+  const resetBtn = document.getElementById('resetBtn');
+  const gArc = document.getElementById('gArc');
+  const gText = document.getElementById('gText');
+  const repsEl = document.getElementById('reps');
+  const setStateEl = document.getElementById('setState');
+  const effInfoEl = document.getElementById('effInfo');
+  const logEl = document.getElementById('log');
+
+  // --- State ---
+  let ws=null, MVC=null, reps=0, effReps=0, lastPeak=0, thr=0, cooldown=0;
+  const FS_ENV = 500, WIN = Math.floor(0.25*FS_ENV);
+  const buf = new Float32Array(WIN); let idx=0, filled=false;
+
+  function gauge(pct){
+    // map 0..100 to arc (10,110) to (190,110) radius 90
+    const clamped = Math.max(0, Math.min(100, pct));
+    const ang = Math.PI*(1 + (clamped/100)); // PI..2PI
+    const x = 100 + 90*Math.cos(ang), y = 110 + 90*Math.sin(ang);
+    const large = clamped>50?1:0;
+    gArc.setAttribute('d', `M10,110 A90,90 0 ${large} 1 ${x.toFixed(2)},${y.toFixed(2)}`);
+    gText.textContent = (MVC? clamped.toFixed(0):'--') + ' %MVC';
+  }
+  function rms(a){ let s=0; for(let i=0;i<a.length;i++) s+=a[i]*a[i]; return Math.sqrt(s/a.length); }
+  function log(line){ logEl.textContent = line + "\n" + logEl.textContent; }
+
+  async function connect(){
+    // In de gym: esp AP -> hostname is 192.168.4.1
+    const url = `ws://${location.hostname || '192.168.4.1'}:81`;
+    try {
+      ws = new WebSocket(url);
+      ws.binaryType = "arraybuffer";
+      ws.onopen = ()=> { wsStateEl.textContent='verbonden'; calBtn.disabled=false; resetBtn.disabled=false; };
+      ws.onclose = ()=> { wsStateEl.textContent='niet verbonden'; };
+      ws.onerror = ()=> { wsStateEl.textContent='fout'; };
+      ws.onmessage = (ev)=>{
+        const dv=new DataView(ev.data);
+        const env = dv.getFloat32(4, true);   // uit je ESP-packet
+        buf[idx++]=env; if(idx>=buf.length){idx=0; filled=true;}
+        if(!filled) return;
+
+        const r = rms(buf);
+        if(!MVC){ // auto-MVC tot je kalibreert
+          MVC = Math.max(MVC||0, r*1.2);
+        }
+        const pct = 100*r/MVC;
+        gauge(pct);
+
+        // simpele rep-detectie
+        const now = performance.now();
+        if(thr===0) thr = r*1.2;
+        if (cooldown < now){
+          if (r>thr && r>lastPeak){
+            lastPeak=r;
+          } else if (lastPeak>0 && r < lastPeak*0.8){
+            const peakPct = 100*lastPeak/MVC;
+            if (peakPct>40){
+              reps++; repsEl.textContent=reps;
+              if(peakPct>=85) { effReps++; effInfoEl.textContent = `Effectieve reps: ${effReps}`; }
+              thr = 0.6*thr + 0.4*lastPeak;
+              setStateEl.textContent='Goede rep';
+            } else {
+              setStateEl.textContent='Lage activatie';
+            }
+            lastPeak=0; cooldown=now+350;
+          }
+        }
+      };
+    } catch(e){ log('WS error: '+e); }
+  }
+
+  connectBtn.addEventListener('click', connect);
+  calBtn.addEventListener('click', ()=>{
+    // simpele MVC-wizard: neem 3 sec hoogste RMS als referentie
+    MVC = 0; const start=performance.now(); setStateEl.textContent='Kalibreren… druk 3s';
+    const timer=setInterval(()=>{
+      if(!filled) return;
+      const r = rms(buf); MVC = Math.max(MVC, r);
+      if (performance.now()-start>3000){
+        clearInterval(timer);
+        setStateEl.textContent='Kalibratie OK';
+        log('MVC set');
+      }
+    }, 40);
+  });
+  resetBtn.addEventListener('click', ()=>{
+    reps=0; effReps=0; repsEl.textContent='0'; effInfoEl.textContent='Effectieve reps: 0';
+    setStateEl.textContent='Wachten…'; lastPeak=0; thr=0; cooldown=0;
+  });
+
+  gauge(0);
+</script>
+</body>
+</html>
